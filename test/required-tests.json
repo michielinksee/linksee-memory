@@ -30,7 +30,8 @@
     "sqlite-driver.mjs",
     "recall-ranking.mjs",
     "four-gaps.mjs",
-    "auto-title.mjs"
+    "auto-title.mjs",
+    "read-smart-guard.mjs"
   ],
   "packed": [
     "consolidate-no-delete.mjs",

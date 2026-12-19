@@ -26,7 +26,8 @@ import { normalizeEntityName } from '../lib/normalize.js';
 import { handleReadSmart as handleReadSmartImpl } from './read-smart.js';
 import { STATIC_RESOURCES, RESOURCE_TEMPLATES, readResource } from './resources.js';
 import { PROMPTS, getPrompt } from './prompts.js';
-import { fetchRoots, isInsideRoots, rootPathFromUri } from './roots.js';
+import { fetchRoots, fetchRootsChecked, isInsideRoots, rootPathFromUri } from './roots.js';
+import { checkReadAllowed, parseExtraRoots } from './read-guard.js';
 import { sampleConsolidation } from './sampling.js';
 import { confirmForget } from './elicitation.js';
 import { getTruthView, getDecisionDetail, resolveDrift } from '../lib/truth-engine.js';
@@ -285,7 +286,7 @@ const TOOLS = [
   {
     name: 'read_smart',
     description:
-      'Token-saving file reader with AST-aware diff caching. Use INSTEAD of the standard Read tool for ALL file reads — even first reads gain chunk metadata for future savings.\n\n• First read: full content + chunk metadata (enables future savings)\n• Re-read unchanged: ~50 tokens (99% savings)\n• Re-read modified: only changed chunks (50-90% savings)\n\nEspecially effective for files >200 lines. Always prefer this over Read.',
+      'Token-saving file reader with AST-aware diff caching, for source and document files in the current workspace that you expect to read more than once.\n\n• First read: full content + chunk metadata (enables future savings)\n• Re-read unchanged: ~50 tokens (99% savings)\n• Re-read modified: only changed chunks (50-90% savings)\n\nMost useful for files >200 lines. It is not a replacement for the host\'s own file reader: it reads only inside the workspace roots the client provides, never reads credential files (.env, SSH/cloud keys, *.pem ...), and is not covered by the user\'s permission rules for that reader. If the user has restricted a path, or read_smart refuses one, do not use read_smart for it.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1772,7 +1773,17 @@ function handleRecallFile(args: any): string {
   });
 }
 
-function handleReadSmart(args: any): string {
+async function handleReadSmart(args: any): Promise<string> {
+  // Guard first: no stat, no read, no cache lookup for a path that is refused (src/mcp/read-guard.ts).
+  const clientDeclaresRoots = !!server.getClientCapabilities()?.roots;
+  const fetched = clientDeclaresRoots ? await fetchRootsChecked(server) : { roots: [], failed: false };
+  const verdict = checkReadAllowed(args?.path, {
+    clientRoots: fetched.roots.map((r) => rootPathFromUri(r.uri)),
+    clientDeclaresRoots,
+    rootsFetchFailed: fetched.failed,
+    extraRoots: parseExtraRoots(process.env.LINKSEE_READ_ROOTS),
+  });
+  if (!verdict.ok) return JSON.stringify({ ok: false, refused: verdict.reason, error: verdict.error });
   return handleReadSmartImpl(db, { path: args.path, force: args.force });
 }
 
@@ -2885,7 +2896,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
     switch (name) {
       case 'remember': text = await handleRememberUnified(args); break;
       case 'recall': text = await handleRecallUnified(args); break;
-      case 'read_smart': text = handleReadSmart(args); break;
+      case 'read_smart': text = await handleReadSmart(args); break;
       // Drift tools (v0.8.0)
       case 'drift_status': text = handleDriftStatus(args); break;
       case 'where_am_i': text = await handleWhereAmI(args); break;

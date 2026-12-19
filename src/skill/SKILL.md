@@ -258,7 +258,7 @@ Returns: the file's entire edit history + **the user message that drove each edi
 
 ### ③ Before Reading — Use read_smart for files already read
 
-When you need to read a file, **use `read_smart` instead of the standard `Read` tool**:
+When you re-read a workspace source or document file, `read_smart` saves tokens:
 
 ```
 read_smart({
@@ -272,6 +272,8 @@ read_smart({
 - Subsequent reads, changed: only changed chunks returned (50–90% savings)
 
 Especially effective for large files (>1000 lines).
+
+**Limits (on purpose)**: `read_smart` reads only inside the workspace roots and never reads credential files (`.env`, SSH / cloud keys, `*.pem` …). It is not covered by the user's permission rules for the host's own `Read` tool, so it is not a way around them: if the user has restricted a path, or `read_smart` refuses one, do not use `read_smart` for it.
 
 ### ③.5 Updating existing memory — use update_memory, not forget+remember
 
@@ -361,7 +363,7 @@ Recording `prior_belief` leaves a **belief-update history**. Later, this becomes
 
 1. **At any new task start, always call `recall` first** (even briefly)
 2. **Before touching the same file, verify history via `recall_file`**
-3. **Prefer `read_smart` over `Read` for larger files**
+3. **Prefer `read_smart` for re-reading larger workspace files** (never for credential files or paths the user has restricted)
 4. **When an error occurs, record a `caveat` immediately** (on the spot — don't defer)
 5. **When the user is surprised or says "interesting", record a `learning`**
 6. **Before risky/irreversible actions, proactively recall caveats** (Case H)
@@ -372,7 +374,7 @@ Recording `prior_belief` leaves a **belief-update history**. Later, this becomes
 
 1. ❌ Start a task without recalling first
 2. ❌ Solve an error on the spot without recording — future you (or another agent) will hit the same failure
-3. ❌ Use `Read` everywhere instead of `read_smart` (wastes tokens)
+3. ❌ Use `read_smart` to reach a file the user's permission rules keep from `Read`
 4. ❌ Write caveats in a flippant tone — preserve them seriously
 5. ❌ Try to call a `consolidate` tool — there is none; consolidation is a CLI subcommand / server opt-in (see below)
 6. ❌ Recall the same entity twice in one session without new context (wastes tokens)
