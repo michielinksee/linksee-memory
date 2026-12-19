@@ -13,7 +13,7 @@ import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { isInsideDir, isSecretPath } from '../dist/mcp/read-guard.js';
+import { checkReadAllowed, isInsideDir, isSecretPath } from '../dist/mcp/read-guard.js';
 
 let failures = 0;
 const check = (name, cond, extra = '') => {
@@ -24,7 +24,9 @@ const check = (name, cond, extra = '') => {
 const MARK = 'LINKSEE-TEST-SECRET-7f3a'; // every file that must not come back contains this
 
 // roots: undefined → the client does not declare the capability; 'error' → declares it, then fails roots/list
-async function withServer(dbDir, { roots, env = {} }, fn) {
+// roots may be a function, so a test can change what the client answers between calls.
+async function withServer(dbDir, { roots: rootsOpt, listChanged = false, env = {} }, fn) {
+  const current = () => (typeof rootsOpt === 'function' ? rootsOpt() : rootsOpt);
   const child = spawn(process.execPath, ['dist/mcp/server.js'], {
     stdio: ['pipe', 'pipe', 'pipe'],
     env: { ...process.env, LINKSEE_MEMORY_DIR: dbDir, LINKSEE_TELEMETRY: 'off', LINKSEE_READ_ROOTS: '', ...env },
@@ -40,6 +42,7 @@ async function withServer(dbDir, { roots, env = {} }, fn) {
       if (!line) continue;
       let m; try { m = JSON.parse(line); } catch { continue; }
       if (m.method === 'roots/list' && m.id !== undefined) {
+        const roots = current();
         const reply = roots === 'error'
           ? { jsonrpc: '2.0', id: m.id, error: { code: -32603, message: 'roots unavailable' } }
           : { jsonrpc: '2.0', id: m.id, result: { roots: (roots ?? []).map((p) => ({ uri: pathToFileURL(p).href })) } };
@@ -63,10 +66,14 @@ async function withServer(dbDir, { roots, env = {} }, fn) {
     return { json, text: JSON.stringify(r) };
   };
   try {
-    const capabilities = roots === undefined ? {} : { roots: { listChanged: false } };
+    const capabilities = current() === undefined ? {} : { roots: { listChanged } };
+    const rootsChanged = async () => {
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/roots/list_changed' }) + '\n');
+      await rpc('ping', {}); // answered after the notification was handled (same stream, in order)
+    };
     await rpc('initialize', { protocolVersion: '2024-11-05', capabilities, clientInfo: { name: 'test', version: '1' } });
     child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
-    await fn({ rpc, read });
+    await fn({ rpc, read, rootsChanged });
   } finally {
     const exited = new Promise((r) => child.once('exit', r));
     child.kill();
@@ -92,6 +99,7 @@ try {
   const pubKey = w(join(proj, 'id_ed25519.pub'), 'ssh-ed25519 AAAA-public\n');
   const inSibling = w(join(sibling, 'data.txt'), `${MARK} sibling\n`);
   const inOther = w(join(other, 'data.txt'), `${MARK} other\n`);
+  w(join(base, 'data.txt'), `${MARK} parent of the link target\n`); // where app/linked/../data.txt leads on POSIX
   const inExtra = w(join(extra, 'memo.md'), '# memo\n');
   const awsCreds = w(join(home, '.aws', 'credentials'), `${MARK} aws\n`);
   const secretsInRoot = [
@@ -134,6 +142,14 @@ try {
   check('outside: parent', !isInsideDir('/w', '/w/app', 'linux'));
   check('win32: case and separators', isInsideDir('C:\\Work\\App\\a.ts', 'c:/work/app', 'win32'));
   check('win32: sibling with the same prefix', !isInsideDir('C:\\Work\\App2\\a.ts', 'c:/work/app', 'win32'));
+  // Codex review 1 of #42: on POSIX a backslash is part of a name, not a separator.
+  check('posix: "app\\escape" is a sibling of app, not inside it', !isInsideDir('/w/app\\escape/data.txt', '/w/app', 'linux'));
+  check('posix: a trailing backslash name is not the root', !isInsideDir('/w/app\\', '/w/app', 'darwin'));
+  const open = { clientRoots: [], clientDeclaresRoots: false, rootsFetchFailed: false, extraRoots: [] };
+  const unc = checkReadAllowed('\\\\no-such-host.invalid\\share\\notes.txt', { ...open, platform: 'win32' });
+  check('win32, no roots: a network path is refused before it is resolved', unc.ok === false && unc.reason === 'bad_path');
+  const rel = checkReadAllowed('src/index.ts', open);
+  check('a relative path is refused', rel.ok === false && rel.reason === 'bad_path');
 
   // ---- 2. a client that gives roots ----------------------------------------------------------------
   console.log('\n[2] client with roots = [app]');
@@ -165,6 +181,17 @@ try {
       console.log('  skip link cases (this filesystem refused to create links)');
     }
 
+    // Codex review 1 of #42: the OS follows the link before "..", so on POSIX this names <base>/data.txt
+    // (outside); on Windows ".." is applied first and it names app/data.txt (missing). Either way: no content.
+    const dotdot = await read(links ? linkOut + '/../data.txt' : join(other, '..', 'data.txt'));
+    check('link followed by ".." does not read the file next to the link target', dotdot.json.ok === false && !dotdot.text.includes(MARK));
+    if (process.platform !== 'win32') {
+      const esc = proj + '\\escape';
+      mkdirSync(esc, { recursive: true });
+      check('posix: a sibling directory named "app\\escape" is outside', refused(await read(w(join(esc, 'data.txt'), `${MARK} esc\n`)), 'outside_roots'));
+    }
+    check('a relative path is refused', (await read('index.ts')).json.refused === 'bad_path');
+
     const bad = await read('');
     check('an empty path is refused, not read', bad.json.ok === false && bad.json.refused === 'bad_path');
 
@@ -173,6 +200,19 @@ try {
     check('the description no longer says to use it for ALL file reads', desc.length > 0 && !/ALL file reads/i.test(desc) && !/Always prefer this over Read/i.test(desc) && !/INSTEAD of the standard Read/i.test(desc));
     check('the description states the limits', /workspace roots/.test(desc) && /credential files/.test(desc) && /permission rules/.test(desc));
   });
+
+  // ---- 2b. a root that is taken away stops being readable at once (Codex review 1 of #42) -------------
+  console.log('\n[2b] the client removes a root');
+  for (const listChanged of [false, true]) {
+    let now = [proj];
+    await withServer(join(base, `db-revoke-${listChanged}`), { roots: () => now, listChanged }, async ({ read, rootsChanged }) => {
+      check(`listChanged:${listChanged} — read while the root is there`, (await read(inside)).json.ok === true);
+      now = [extra];
+      if (listChanged) await rootsChanged();
+      check(`listChanged:${listChanged} — refused right after the root is removed`, refused(await read(inside, true), 'outside_roots'));
+      check(`listChanged:${listChanged} — the new root is readable`, (await read(inExtra)).json.ok === true);
+    });
+  }
 
   // ---- 3. roots declared, roots/list fails → nothing is read ---------------------------------------
   console.log('\n[3] client declares roots, then roots/list fails');

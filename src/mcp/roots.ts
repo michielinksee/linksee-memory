@@ -19,9 +19,9 @@ let lastFetched = 0;
 let lastFetchFailed = false;
 const STALE_MS = 60_000; // re-fetch at most once a minute
 
-export async function fetchRoots(server: Server): Promise<Root[]> {
+export async function fetchRoots(server: Server, opts: { fresh?: boolean } = {}): Promise<Root[]> {
   const now = Date.now();
-  if (cachedRoots && now - lastFetched < STALE_MS) return cachedRoots;
+  if (!opts.fresh && cachedRoots && now - lastFetched < STALE_MS) return cachedRoots;
   try {
     // Protocol.request(request, RESULT schema). This passed the REQUEST schema, so every client's
     // reply — `{ roots: [...] }` — failed validation against a shape expecting `{ method: 'roots/list' }`,
@@ -43,8 +43,12 @@ export async function fetchRoots(server: Server): Promise<Root[]> {
 // Same as fetchRoots, but also says whether the client answered. read_smart needs the difference:
 // "the client has no roots" and "we could not ask" both look like [] above, and only one of them
 // may be read as permission.
-export async function fetchRootsChecked(server: Server): Promise<{ roots: Root[]; failed: boolean }> {
-  const roots = await fetchRoots(server);
+//
+// `fresh` skips the one-minute cache. read_smart passes it unless the client promised to send
+// roots/list_changed (the server drops the cache on that notification): a root the user removed must
+// stop being readable at once, not a minute later.
+export async function fetchRootsChecked(server: Server, opts: { fresh?: boolean } = {}): Promise<{ roots: Root[]; failed: boolean }> {
+  const roots = await fetchRoots(server, opts);
   return { roots, failed: lastFetchFailed };
 }
 

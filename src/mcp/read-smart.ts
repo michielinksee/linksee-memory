@@ -37,13 +37,17 @@ function toMeta(c: Chunk): StoredChunkMeta {
 
 export function handleReadSmart(
   db: Database,
-  args: { path: string; force?: boolean }
+  // `path` is the name the caller used: the cache key and what is reported back.
+  // `readPath` is the file actually opened — the MCP server passes the real path its guard judged
+  // (src/mcp/read-guard.ts). Every stat and read below goes through it.
+  args: { path: string; force?: boolean; readPath?: string }
 ): string {
   const { path, force = false } = args;
+  const readPath = args.readPath ?? path;
 
   let stat;
   try {
-    stat = statSync(path);
+    stat = statSync(readPath);
   } catch (e: any) {
     return JSON.stringify({ ok: false, error: `File not found: ${path}` });
   }
@@ -55,7 +59,7 @@ export function handleReadSmart(
 
   // --- CASE A: first read or force ---
   if (!prior || force) {
-    const content = readFileSync(path, 'utf8');
+    const content = readFileSync(readPath, 'utf8');
     const fileHash = hashFile(content);
     const chunks = chunkFile(path, content);
     const chunkMeta = chunks.map(toMeta);
@@ -108,7 +112,7 @@ export function handleReadSmart(
   }
 
   // --- CASE C: mtime changed → compute hash, maybe false alarm ---
-  const content = readFileSync(path, 'utf8');
+  const content = readFileSync(readPath, 'utf8');
   const fileHash = hashFile(content);
 
   if (fileHash === prior.content_hash) {

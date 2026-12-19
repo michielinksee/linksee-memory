@@ -12,14 +12,20 @@
 //      A client that does not declare roots gets no directory restriction (there is nothing to check
 //      against), unless LINKSEE_READ_ROOTS is set, which then is the whole allowed set.
 //
-// Both checks run on the path as written (resolved, no filesystem access) and on its real path
-// (symlinks, junctions and Windows short names followed), so a link inside a root that points at a
-// secret or outside the roots is refused too.
+// Order matters (Codex review 1 of #42):
+//   - The path as written is judged first, with no filesystem access. Only a path that passes is
+//     resolved, so a refused path (for example \\some-host\share\x on Windows) is never touched.
+//   - Then its real path (symlinks, junctions, Windows short names followed) is judged the same way,
+//     and THAT is the path the caller must read. Reading the written path again would let
+//     "root/link/../x" be judged as root/x and read as <link target>/../x.
+//   - "\" is a separator on Windows only. On POSIX it is an ordinary character in a name
+//     ("/work/app\x" is a sibling of /work/app, not a file inside it).
 
 import { realpathSync } from 'node:fs';
 import { delimiter, isAbsolute, resolve } from 'node:path';
 
 export type ReadGuardResult =
+  /** realPath is the file to read (null: nothing exists there). Never read the written path. */
   | { ok: true; realPath: string | null }
   | { ok: false; reason: 'secret_file' | 'outside_roots' | 'roots_unavailable' | 'bad_path'; error: string };
 
@@ -65,6 +71,8 @@ const SECRET_EXTENSIONS = ['.pem', '.key', '.p12', '.pfx', '.ppk', '.jks', '.key
 // .env.example and friends are templates checked into repositories, not secrets.
 const ENV_TEMPLATE = /^\.env\.(example|sample|template|dist|defaults)$/;
 
+// Deliberately treats "\" as a separator on every platform: for the secret check, reading too much
+// into a name only refuses more.
 function segmentsOf(p: string): string[] {
   return p
     .replace(/\\/g, '/')
@@ -97,9 +105,8 @@ export function isSecretPath(p: string): boolean {
 }
 
 function normForCompare(p: string, platform: NodeJS.Platform): string {
-  let n = p.replace(/\\/g, '/').replace(/\/+$/, '');
-  if (platform === 'win32') n = n.toLowerCase();
-  return n;
+  if (platform === 'win32') return p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  return p.replace(/\/+$/, '');
 }
 
 /** True when filePath is dir itself or below it. A sibling sharing a prefix (/work/app2 vs /work/app) is not. */
@@ -133,6 +140,9 @@ export function checkReadAllowed(inputPath: unknown, ctx: ReadGuardContext): Rea
   if (typeof inputPath !== 'string' || inputPath.length === 0 || inputPath.includes('\0')) {
     return { ok: false, reason: 'bad_path', error: 'path must be a non-empty string' };
   }
+  if (!isAbsolute(inputPath)) {
+    return { ok: false, reason: 'bad_path', error: 'read_smart needs an absolute path' };
+  }
   const lexical = resolve(inputPath);
 
   // Windows alternate data streams ("file::$DATA", "file:stream") name the same file under another spelling.
@@ -140,18 +150,22 @@ export function checkReadAllowed(inputPath: unknown, ctx: ReadGuardContext): Rea
     return { ok: false, reason: 'bad_path', error: 'read_smart does not read paths that contain ":" after the drive letter' };
   }
 
-  const real = realOrNull(lexical);
+  const refuseSecret = (): ReadGuardResult => ({
+    ok: false,
+    reason: 'secret_file',
+    error: `read_smart does not read credential files (${inputPath}). ${FALLBACK}`,
+  });
+  const refuseOutside = (): ReadGuardResult => ({
+    ok: false,
+    reason: 'outside_roots',
+    error:
+      `read_smart reads only inside the workspace roots (${inputPath} is outside). ${FALLBACK} ` +
+      'To let read_smart read another directory, the user can list it in LINKSEE_READ_ROOTS.',
+  });
 
-  // 1. Secret files — always.
-  if (isSecretPath(lexical) || (real !== null && isSecretPath(real))) {
-    return {
-      ok: false,
-      reason: 'secret_file',
-      error: `read_smart does not read credential files (${inputPath}). ${FALLBACK}`,
-    };
-  }
+  // ---- A. the path as written: no filesystem access for the requested path up to here -------------
+  if (isSecretPath(inputPath) || isSecretPath(lexical)) return refuseSecret();
 
-  // 2. Roots.
   if (ctx.clientDeclaresRoots && ctx.rootsFetchFailed) {
     return {
       ok: false,
@@ -159,9 +173,11 @@ export function checkReadAllowed(inputPath: unknown, ctx: ReadGuardContext): Rea
       error: `read_smart could not get the workspace roots from the client, so it reads nothing. ${FALLBACK}`,
     };
   }
+
   const restricted = ctx.clientDeclaresRoots || ctx.extraRoots.length > 0;
+  const allowed: string[] = [];
   if (restricted) {
-    const allowed: string[] = [];
+    // Roots come from the client and the user, not from the model, so resolving them is fine.
     for (const r of [...ctx.clientRoots, ...ctx.extraRoots]) {
       if (!r || !isAbsolute(r)) continue;
       const rl = resolve(r);
@@ -169,20 +185,20 @@ export function checkReadAllowed(inputPath: unknown, ctx: ReadGuardContext): Rea
       const rr = realOrNull(rl);
       if (rr !== null) allowed.push(rr);
     }
-    // An existing file is judged by where it really is; a missing one by the path as written
-    // (so "not found" is not an oracle for what exists outside the roots).
-    const subject = real ?? lexical;
-    const inside = allowed.some((d) => isInsideDir(subject, d, platform));
-    if (!inside) {
-      return {
-        ok: false,
-        reason: 'outside_roots',
-        error:
-          `read_smart reads only inside the workspace roots (${inputPath} is outside). ${FALLBACK} ` +
-          'To let read_smart read another directory, the user can list it in LINKSEE_READ_ROOTS.',
-      };
-    }
+    if (!allowed.some((d) => isInsideDir(lexical, d, platform))) return refuseOutside();
+  } else if (platform === 'win32' && /^[\\/]{2}/.test(inputPath)) {
+    // No roots to hold it to: a network or device path (\\host\share, \\?\, \\.\) would make the
+    // server reach out to whatever host the model was told to name.
+    return { ok: false, reason: 'bad_path', error: `read_smart does not read network or device paths (${inputPath}). ${FALLBACK}` };
   }
+
+  // ---- B. where the path really leads ----------------------------------------------------------------
+  // Resolved from the path as written, not from `lexical`: the OS follows a link before it applies "..".
+  const real = realOrNull(inputPath);
+  if (real === null) return { ok: true, realPath: null };
+
+  if (isSecretPath(real)) return refuseSecret();
+  if (restricted && !allowed.some((d) => isInsideDir(real, d, platform))) return refuseOutside();
 
   return { ok: true, realPath: real };
 }

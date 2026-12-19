@@ -14,6 +14,7 @@ import {
   ReadResourceRequestSchema,
   ListPromptsRequestSchema,
   GetPromptRequestSchema,
+  RootsListChangedNotificationSchema,
 } from '@modelcontextprotocol/sdk/types.js';
 import { openDb, runMigrations, DbRefusedError } from '../db/migrate.js';
 import { NoSqliteDriverError } from '../db/sqlite.js';
@@ -26,7 +27,7 @@ import { normalizeEntityName } from '../lib/normalize.js';
 import { handleReadSmart as handleReadSmartImpl } from './read-smart.js';
 import { STATIC_RESOURCES, RESOURCE_TEMPLATES, readResource } from './resources.js';
 import { PROMPTS, getPrompt } from './prompts.js';
-import { fetchRoots, fetchRootsChecked, isInsideRoots, rootPathFromUri } from './roots.js';
+import { fetchRoots, fetchRootsChecked, invalidateRootsCache, isInsideRoots, rootPathFromUri } from './roots.js';
 import { checkReadAllowed, parseExtraRoots } from './read-guard.js';
 import { sampleConsolidation } from './sampling.js';
 import { confirmForget } from './elicitation.js';
@@ -1775,8 +1776,12 @@ function handleRecallFile(args: any): string {
 
 async function handleReadSmart(args: any): Promise<string> {
   // Guard first: no stat, no read, no cache lookup for a path that is refused (src/mcp/read-guard.ts).
-  const clientDeclaresRoots = !!server.getClientCapabilities()?.roots;
-  const fetched = clientDeclaresRoots ? await fetchRootsChecked(server) : { roots: [], failed: false };
+  const rootsCap = server.getClientCapabilities()?.roots;
+  const clientDeclaresRoots = !!rootsCap;
+  // Cached roots only for a client that tells us when they change; otherwise ask every time.
+  const fetched = clientDeclaresRoots
+    ? await fetchRootsChecked(server, { fresh: rootsCap?.listChanged !== true })
+    : { roots: [], failed: false };
   const verdict = checkReadAllowed(args?.path, {
     clientRoots: fetched.roots.map((r) => rootPathFromUri(r.uri)),
     clientDeclaresRoots,
@@ -1784,7 +1789,10 @@ async function handleReadSmart(args: any): Promise<string> {
     extraRoots: parseExtraRoots(process.env.LINKSEE_READ_ROOTS),
   });
   if (!verdict.ok) return JSON.stringify({ ok: false, refused: verdict.reason, error: verdict.error });
-  return handleReadSmartImpl(db, { path: args.path, force: args.force });
+  if (verdict.realPath === null) return JSON.stringify({ ok: false, error: `File not found: ${args.path}` });
+  // Read the real path that was judged, never the written one again (a link followed by ".." names
+  // two different files depending on who resolves it).
+  return handleReadSmartImpl(db, { path: args.path, force: args.force, readPath: verdict.realPath });
 }
 
 // ============================================================
@@ -2888,6 +2896,9 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       : t));
   return { tools };
 });
+
+// A root the user removed stops counting at once (read_smart's guard reads the roots).
+server.setNotificationHandler(RootsListChangedNotificationSchema, async () => { invalidateRootsCache(); });
 
 server.setRequestHandler(CallToolRequestSchema, async (req) => {
   const { name, arguments: args } = req.params;
