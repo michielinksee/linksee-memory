@@ -21,8 +21,8 @@
 //   - "\" is a separator on Windows only. On POSIX it is an ordinary character in a name
 //     ("/work/app\x" is a sibling of /work/app, not a file inside it).
 
-import { realpathSync } from 'node:fs';
-import { delimiter, isAbsolute, resolve } from 'node:path';
+import { lstatSync, readlinkSync, realpathSync } from 'node:fs';
+import { delimiter, dirname, isAbsolute, parse, resolve, sep } from 'node:path';
 
 export type ReadGuardResult =
   /** realPath is the file to read (null: nothing exists there). Never read the written path. */
@@ -51,6 +51,12 @@ const SECRET_DIRS = new Set(['.ssh', '.aws', '.gnupg', '.kube', '.azure', '.pass
 const SECRET_SEQUENCES: string[][] = [
   ['.config', 'gcloud'],
   ['.config', 'gh'],
+  ['.config', 'git', 'credentials'],
+  ['.config', 'rclone', 'rclone.conf'],
+  ['.local', 'share', 'keyrings'],
+  ['.cargo', 'credentials'],
+  ['.cargo', 'credentials.toml'],
+  ['.gem', 'credentials'],
   ['appdata', 'roaming', 'gcloud'],
   ['appdata', 'roaming', 'github cli'],
   ['library', 'keychains'],
@@ -104,15 +110,20 @@ export function isSecretPath(p: string): boolean {
   return false;
 }
 
-function normForCompare(p: string, platform: NodeJS.Platform): string {
-  if (platform === 'win32') return p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-  return p.replace(/\/+$/, '');
+function normForCompare(p: string, platform: NodeJS.Platform, exactCase: boolean): string {
+  if (platform !== 'win32') return p.replace(/\/+$/, '');
+  const n = p.replace(/\\/g, '/').replace(/\/+$/, '');
+  return exactCase ? n : n.toLowerCase();
 }
 
-/** True when filePath is dir itself or below it. A sibling sharing a prefix (/work/app2 vs /work/app) is not. */
-export function isInsideDir(filePath: string, dir: string, platform: NodeJS.Platform = process.platform): boolean {
-  const f = normForCompare(filePath, platform);
-  const d = normForCompare(dir, platform);
+/**
+ * True when filePath is dir itself or below it. A sibling sharing a prefix (/work/app2 vs /work/app) is not.
+ * exactCase: compare case as written even on Windows — for two real paths, which carry the case on disk
+ * (a Windows directory can be case-sensitive, where "APP" and "app" are different directories).
+ */
+export function isInsideDir(filePath: string, dir: string, platform: NodeJS.Platform = process.platform, exactCase = false): boolean {
+  const f = normForCompare(filePath, platform, exactCase);
+  const d = normForCompare(dir, platform, exactCase);
   if (d.length === 0) return f.startsWith('/'); // dir was "/" (POSIX root)
   return f === d || f.startsWith(d + '/');
 }
@@ -123,6 +134,42 @@ function realOrNull(p: string): string | null {
   } catch {
     return null;
   }
+}
+
+/** Windows: \\host\share, \\?\UNC\..., \\.\device — anything that is not on a drive letter. */
+export function isNetworkOrDevicePath(p: string): boolean {
+  if (!/^[\\/]{2}/.test(p)) return false;
+  return !/^[\\/]{2}\?[\\/][A-Za-z]:([\\/]|$)/.test(p); // \\?\C:\... is a local drive path
+}
+
+// Windows only. Walks the path one component at a time with lstat/readlink — neither follows a link —
+// and says whether any link on the way points at a network or device path. realpath would find that
+// out by going there (Codex review 2 of #42).
+function leadsToNetwork(start: string): boolean {
+  let cur = start;
+  for (let hops = 0; hops < 40; hops++) {
+    const root = parse(cur).root;
+    const parts = cur.slice(root.length).split(/[\\/]+/).filter((s) => s.length > 0);
+    let at = root;
+    let jumped = false;
+    for (let i = 0; i < parts.length; i++) {
+      at = at.endsWith(sep) || at.length === 0 ? at + parts[i] : at + sep + parts[i];
+      let st;
+      try { st = lstatSync(at); } catch { return false; } // nothing there: nothing to follow
+      if (!st.isSymbolicLink()) continue;
+      let target: string;
+      try { target = readlinkSync(at); } catch { return true; }
+      target = target.replace(/^\\\\\?\\UNC\\/i, '\\\\');
+      if (!isAbsolute(target)) target = resolve(dirname(at), target);
+      if (isNetworkOrDevicePath(target)) return true;
+      target = target.replace(/^\\\\\?\\/, '');
+      cur = resolve(target, ...parts.slice(i + 1));
+      jumped = true;
+      break;
+    }
+    if (!jumped) return false;
+  }
+  return true; // too many links: refuse
 }
 
 /** Parse LINKSEE_READ_ROOTS: absolute directories separated by the platform path delimiter (; or :). */
@@ -175,7 +222,8 @@ export function checkReadAllowed(inputPath: unknown, ctx: ReadGuardContext): Rea
   }
 
   const restricted = ctx.clientDeclaresRoots || ctx.extraRoots.length > 0;
-  const allowed: string[] = [];
+  const allowed: string[] = [];      // as written and real: for the path as written (case-insensitive on Windows)
+  const allowedReal: string[] = [];  // real only: for the real path, compared in the case on disk
   if (restricted) {
     // Roots come from the client and the user, not from the model, so resolving them is fine.
     for (const r of [...ctx.clientRoots, ...ctx.extraRoots]) {
@@ -183,22 +231,28 @@ export function checkReadAllowed(inputPath: unknown, ctx: ReadGuardContext): Rea
       const rl = resolve(r);
       allowed.push(rl);
       const rr = realOrNull(rl);
-      if (rr !== null) allowed.push(rr);
+      if (rr !== null) { allowed.push(rr); allowedReal.push(rr); }
     }
     if (!allowed.some((d) => isInsideDir(lexical, d, platform))) return refuseOutside();
-  } else if (platform === 'win32' && /^[\\/]{2}/.test(inputPath)) {
+  } else if (platform === 'win32' && isNetworkOrDevicePath(inputPath)) {
     // No roots to hold it to: a network or device path (\\host\share, \\?\, \\.\) would make the
     // server reach out to whatever host the model was told to name.
     return { ok: false, reason: 'bad_path', error: `read_smart does not read network or device paths (${inputPath}). ${FALLBACK}` };
   }
 
   // ---- B. where the path really leads ----------------------------------------------------------------
+  // A local path must not lead to another machine through a link. (A workspace that is itself on a
+  // share got here because the path as written is inside an allowed root.)
+  if (platform === 'win32' && !isNetworkOrDevicePath(lexical) && leadsToNetwork(lexical)) {
+    return { ok: false, reason: 'bad_path', error: `read_smart does not follow links to network or device paths (${inputPath}). ${FALLBACK}` };
+  }
+
   // Resolved from the path as written, not from `lexical`: the OS follows a link before it applies "..".
   const real = realOrNull(inputPath);
   if (real === null) return { ok: true, realPath: null };
 
   if (isSecretPath(real)) return refuseSecret();
-  if (restricted && !allowed.some((d) => isInsideDir(real, d, platform))) return refuseOutside();
+  if (restricted && !allowedReal.some((d) => isInsideDir(real, d, platform, true))) return refuseOutside();
 
   return { ok: true, realPath: real };
 }

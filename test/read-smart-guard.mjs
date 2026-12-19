@@ -13,7 +13,8 @@ import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { checkReadAllowed, isInsideDir, isSecretPath } from '../dist/mcp/read-guard.js';
+import { checkReadAllowed, isInsideDir, isNetworkOrDevicePath, isSecretPath } from '../dist/mcp/read-guard.js';
+import { rootPathFromUri } from '../dist/mcp/roots.js';
 
 let failures = 0;
 const check = (name, cond, extra = '') => {
@@ -130,7 +131,8 @@ try {
     '/Users/u/Library/Keychains/login.keychain-db', '/w/app/.env', '/w/app/.env.local', '/w/app/.ENV', '/w/app/.env.',
     '/w/app/id_ed25519', '/w/app/ID_RSA', '/w/app/cert.pem', '/w/app/private.KEY', '/w/app/store.p12', '/home/u/.netrc',
     '/home/u/.npmrc', '/home/u/.git-credentials', '/home/u/.docker/config.json', '/home/u/.gnupg/secring.gpg', '/home/u/.kube/config',
-    '/home/u/.claude/.credentials.json',
+    '/home/u/.claude/.credentials.json', '/home/u/.config/git/credentials', '/home/u/.local/share/keyrings/login.keyring',
+    '/home/u/.cargo/credentials.toml',
   ]) check(`secret: ${p}`, isSecretPath(p) === true);
   for (const p of [
     '/w/app/src/index.ts', '/w/app/.env.example', '/w/app/.env.sample', '/w/app/id_rsa.pub', '/w/app/environment.ts',
@@ -148,6 +150,16 @@ try {
   const open = { clientRoots: [], clientDeclaresRoots: false, rootsFetchFailed: false, extraRoots: [] };
   const unc = checkReadAllowed('\\\\no-such-host.invalid\\share\\notes.txt', { ...open, platform: 'win32' });
   check('win32, no roots: a network path is refused before it is resolved', unc.ok === false && unc.reason === 'bad_path');
+  // Codex review 2 of #42.
+  check('win32: real paths are compared in the case on disk (case-sensitive directories)', !isInsideDir('C:\\work\\APP\\x.txt', 'C:\\work\\app', 'win32', true) && isInsideDir('C:\\work\\app\\x.txt', 'C:\\work\\app', 'win32', true));
+  check('network path: \\\\host\\share', isNetworkOrDevicePath('\\\\host\\share\\x') && isNetworkOrDevicePath('\\\\?\\UNC\\host\\share') && isNetworkOrDevicePath('\\\\.\\pipe\\x'));
+  check('not a network path: a drive, also in \\\\?\\ form', !isNetworkOrDevicePath('C:\\work\\x') && !isNetworkOrDevicePath('\\\\?\\C:\\work\\x') && !isNetworkOrDevicePath('/work/x'));
+  if (process.platform === 'win32') {
+    check('win32: a root on a share is understood', rootPathFromUri('file://fileserver/share/project') === '\\\\fileserver\\share\\project');
+    check('win32: an encoded drive root is understood', rootPathFromUri('file:///C%3A/Users/u/app').toLowerCase() === 'c:\\users\\u\\app');
+  } else {
+    check('posix: a root URI is understood', rootPathFromUri('file:///home/u/my%20app') === '/home/u/my app');
+  }
   const rel = checkReadAllowed('src/index.ts', open);
   check('a relative path is refused', rel.ok === false && rel.reason === 'bad_path');
 

@@ -1791,8 +1791,9 @@ async function handleReadSmart(args: any): Promise<string> {
   if (!verdict.ok) return JSON.stringify({ ok: false, refused: verdict.reason, error: verdict.error });
   if (verdict.realPath === null) return JSON.stringify({ ok: false, error: `File not found: ${args.path}` });
   // Read the real path that was judged, never the written one again (a link followed by ".." names
-  // two different files depending on who resolves it).
-  return handleReadSmartImpl(db, { path: args.path, force: args.force, readPath: verdict.realPath });
+  // two different files depending on who resolves it). The real path is the cache key too, so a link
+  // that is pointed at another file is a different entry, not "unchanged".
+  return handleReadSmartImpl(db, { path: verdict.realPath, force: args.force });
 }
 
 // ============================================================

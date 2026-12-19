@@ -37,13 +37,12 @@ function toMeta(c: Chunk): StoredChunkMeta {
 
 export function handleReadSmart(
   db: Database,
-  // `path` is the name the caller used: the cache key and what is reported back.
-  // `readPath` is the file actually opened — the MCP server passes the real path its guard judged
-  // (src/mcp/read-guard.ts). Every stat and read below goes through it.
-  args: { path: string; force?: boolean; readPath?: string }
+  // The MCP server passes the real path its guard judged (src/mcp/read-guard.ts): it is the file opened,
+  // the cache key and what is reported back. This function does no access check of its own.
+  args: { path: string; force?: boolean }
 ): string {
   const { path, force = false } = args;
-  const readPath = args.readPath ?? path;
+  const readPath = path;
 
   let stat;
   try {
