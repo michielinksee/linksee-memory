@@ -98,7 +98,9 @@
     "hono": "^4.13.16",
     "@hono/node-server": "^2.1.6",
     "qs": "^6.15.2",
-    "esbuild": "^0.28.1"
+    "esbuild": "^0.28.1",
+    "cross-spawn": "^7.1.1",
+    "semver": "^7.8.6"
   },
   "pnpm": {
     "onlyBuiltDependencies": [
@@ -109,7 +111,9 @@
       "hono": "^4.13.16",
       "qs": "^6.15.2",
       "esbuild": "^0.28.1",
-      "@hono/node-server": "^2.1.6"
+      "@hono/node-server": "^2.1.6",
+      "cross-spawn": "^7.1.1",
+      "semver": "^7.8.6"
     }
   }
 }
