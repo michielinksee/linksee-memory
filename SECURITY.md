@@ -4,7 +4,7 @@
 
 Please report security issues **privately** — do not open a public issue.
 
-- Email: **security@synapse-arrows.com**
+- Email: **contact@synapse-arrows.com**
 - Or use GitHub's [private vulnerability reporting](https://github.com/michielinksee/linksee-memory/security/advisories/new)
 
 We aim to acknowledge within 72 hours and to ship a fix or mitigation before any public disclosure.
