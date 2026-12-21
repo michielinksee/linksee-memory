@@ -67,6 +67,8 @@ Weekly report: [Discussion #16](https://github.com/michielinksee/linksee-memory/
 - The memory is shared on one machine. There is no sync to another machine; to hand it over, copy `~/.linksee-memory/` (with every client closed).
 - A database from a very early version (schema 1–5) is refused without being changed. Close every client and keep them closed while it runs, then `npx -y linksee-memory@0.17.2 migrate --dry` and `npx -y linksee-memory@0.17.2 migrate`: it migrates a copy and moves the original files, as one set, into `memory.db.pre-migrate-<time>/` ([details and how to go back](docs/troubleshooting.md)).
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-michielinksee-linksee-memory-72a7c28d/badge.svg)](https://www.tensorblock.co/mcp/servers/github-michielinksee-linksee-memory-72a7c28d)
+
 [![npm](https://img.shields.io/npm/v/linksee-memory.svg)](https://www.npmjs.com/package/linksee-memory)
 [![license](https://img.shields.io/npm/l/linksee-memory.svg)](./LICENSE)
 [![mcp-registry](https://img.shields.io/badge/MCP-Official_Registry-6366f1)](https://registry.modelcontextprotocol.io/)
